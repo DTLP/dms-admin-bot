@@ -495,6 +495,70 @@ func TestLockMailbox(t *testing.T) {
 	}
 }
 
+func TestRotateMailboxPassword(t *testing.T) {
+	savedExec := dockerExec
+	savedInput := dockerExecInput
+	t.Cleanup(func() {
+		dockerExec = savedExec
+		dockerExecInput = savedInput
+	})
+
+	var commands []string
+	dockerExec = func(args ...string) (string, error) {
+		commands = append(commands, strings.Join(args, " "))
+		return "", nil
+	}
+	var input string
+	dockerExecInput = func(in string, args ...string) (string, error) {
+		input = in
+		commands = append(commands, strings.Join(args, " "))
+		return "", nil
+	}
+
+	lines, password := rotateMailboxPassword("admin@example.com")
+	if len(password) != alertPasswordLength {
+		t.Errorf("password length = %d, want %d", len(password), alertPasswordLength)
+	}
+	if got, want := input, password+"\n"+password+"\n"; got != want {
+		t.Errorf("dockerExecInput input = %q, want %q", got, want)
+	}
+
+	joined := strings.Join(lines, "\n") + "\n" + strings.Join(commands, "\n")
+	for _, want := range []string{
+		"dropped IMAP/POP3 sessions",
+		"flushed auth cache",
+		"rotated password",
+		"doveadm kick admin@example.com",
+		"doveadm auth cache flush admin@example.com",
+		"setup email update admin@example.com",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("rotateMailboxPassword output = %q, missing %q", joined, want)
+		}
+	}
+}
+
+func TestResolveLocalMailbox(t *testing.T) {
+	saved := cfg.mailDomain
+	cfg.mailDomain = "example.com"
+	t.Cleanup(func() { cfg.mailDomain = saved })
+
+	fakeDockerExec(t, "admin@example.com|hash\n", "", false)
+
+	got, err := resolveLocalMailbox("Admin")
+	if err != nil {
+		t.Fatalf("resolveLocalMailbox(Admin) error = %v", err)
+	}
+	if got != "admin@example.com" {
+		t.Errorf("resolveLocalMailbox(Admin) = %q, want admin@example.com", got)
+	}
+	for _, arg := range []string{"ghost", "someone@external.example", "bad bad"} {
+		if _, err := resolveLocalMailbox(arg); err == nil {
+			t.Errorf("resolveLocalMailbox(%q) error = nil, want error", arg)
+		}
+	}
+}
+
 func TestNewAlertStore(t *testing.T) {
 	dir := t.TempDir()
 	saved := cfg.mailDomain

@@ -82,6 +82,10 @@ var (
 	// confirmation message id.
 	pendingDelete = map[int]deleteRequest{}
 
+	// pendingPasswordReset holds password resets awaiting confirmation, keyed
+	// by the confirmation message id.
+	pendingPasswordReset = map[int]string{}
+
 	// lastUnauthorizedLog throttles log output from spammers so one flooded
 	// user produces at most one log line per minute.
 	lastUnauthorizedLog = map[int64]time.Time{}
@@ -270,6 +274,8 @@ func handleMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		aliasAdd(bot, msg.Chat.ID, msg.From.ID, msg.CommandArguments())
 	case "alias_delete":
 		aliasDelete(bot, msg.Chat.ID, msg.From.ID, msg.CommandArguments())
+	case "password_reset":
+		passwordReset(bot, msg.Chat.ID, msg.From.ID, msg.CommandArguments())
 	default:
 		sendText(bot, msg.Chat.ID, "Unknown command.\n"+helpText())
 	}
@@ -573,6 +579,11 @@ func handleCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) {
 	case "cancel_del":
 		delete(pendingDelete, cb.Message.MessageID)
 		editText(bot, cb, "Cancelled.")
+	case "pwreset_yes":
+		confirmPasswordReset(bot, cb)
+	case "pwreset_no":
+		delete(pendingPasswordReset, cb.Message.MessageID)
+		editText(bot, cb, "Cancelled.")
 	}
 }
 
@@ -590,6 +601,57 @@ func confirmDelete(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) {
 	}
 	audit(cb.From.ID, "alias_delete alias=%s mailbox=%s", req.aliasAddr, req.mailboxAddr)
 	editText(bot, cb, "Deleted <b>"+escape(req.aliasAddr)+"</b> → <b>"+escape(req.mailboxAddr)+"</b>")
+}
+
+func passwordReset(bot *tgbotapi.BotAPI, chatID, userID int64, args string) {
+	arg := strings.TrimSpace(args)
+	if arg == "" {
+		sendText(bot, chatID, "Usage: /password_reset &lt;mailbox&gt;")
+		return
+	}
+	addr, err := resolveLocalMailbox(arg)
+	if err != nil {
+		sendText(bot, chatID, escape(err.Error()))
+		return
+	}
+
+	row := tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("Reset", "pwreset_yes"),
+		tgbotapi.NewInlineKeyboardButtonData("Cancel", "pwreset_no"),
+	)
+	msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("Reset password for <b>%s</b>?\n\nThis drops all IMAP/POP3 sessions and sends the new password in a separate message.", escape(addr)))
+	msg.ParseMode = "HTML"
+	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row)
+
+	sent, err := bot.Send(msg)
+	if err != nil {
+		log.Printf("send password reset confirmation: %v", err)
+		return
+	}
+	if len(pendingPasswordReset) >= 1000 {
+		pendingPasswordReset = map[int]string{}
+	}
+	pendingPasswordReset[sent.MessageID] = addr
+	audit(userID, "password_reset_request mailbox=%s", addr)
+}
+
+func confirmPasswordReset(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) {
+	addr, ok := pendingPasswordReset[cb.Message.MessageID]
+	delete(pendingPasswordReset, cb.Message.MessageID)
+	if !ok {
+		editText(bot, cb, "Nothing to reset.")
+		return
+	}
+
+	lines, password := rotateMailboxPassword(addr)
+	result := "🔑 <b>Password reset for " + escape(addr) + "</b>\n" + strings.Join(lines, "\n")
+	if password != "" {
+		if err := sendPasswordMessage(bot, cb.Message.Chat.ID, addr, password); err != nil {
+			result += "\n❌ Could not send the new password. Run /password_reset again."
+		}
+	}
+	audit(cb.From.ID, "password_reset mailbox=%s", addr)
+	editText(bot, cb, result)
 }
 
 func clamp(n, lo, hi int) int {
@@ -658,6 +720,27 @@ func resolveMailbox(arg string) (addr string, local bool, err error) {
 		return "", false, err
 	}
 	return fmt.Sprintf("%s@%s", localPart, cfg.mailDomain), true, nil
+}
+
+// resolveLocalMailbox resolves a local mailbox and verifies that it exists in
+// the account database. It is used for actions that must not target aliases or
+// external addresses.
+func resolveLocalMailbox(arg string) (string, error) {
+	addr, local, err := resolveMailbox(arg)
+	if err != nil {
+		return "", err
+	}
+	if !local {
+		return "", fmt.Errorf("%s is not a local mailbox", addr)
+	}
+	accounts, err := readAccounts()
+	if err != nil {
+		return "", err
+	}
+	if !accounts[addr] {
+		return "", fmt.Errorf("mailbox %s does not exist", addr)
+	}
+	return addr, nil
 }
 
 // normalizeFilter validates a /alias_list mailbox filter, which is either a
@@ -730,6 +813,7 @@ func registerCommands(bot *tgbotapi.BotAPI) error {
 		{Command: "alias_list", Description: "List aliases: /alias_list [mailbox|*]"},
 		{Command: "alias_add", Description: "Add an alias: /alias_add <alias> [mailbox]"},
 		{Command: "alias_delete", Description: "Delete an alias: /alias_delete <alias> [mailbox]"},
+		{Command: "password_reset", Description: "Reset a mailbox password: /password_reset <mailbox>"},
 		{Command: "help", Description: "Show the available commands"},
 	}
 	_, err := bot.Request(tgbotapi.NewSetMyCommands(commands...))
@@ -751,6 +835,7 @@ Commands:
 /alias_list [mailbox|*] — list aliases for one mailbox (* lists all)
 /alias_add &lt;alias&gt; [mailbox] — create an alias → mailbox
 /alias_delete &lt;alias&gt; [mailbox] — remove an alias → mailbox mapping (asks for confirmation)
+/password_reset &lt;mailbox&gt; — generate a new password and drop sessions
 %s
 &lt;mailbox&gt; is a local part (e.g. admin) or a full external address
 (e.g. someone@external.example).

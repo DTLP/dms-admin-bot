@@ -890,12 +890,24 @@ func lockMailbox(a *loginAlert) (string, string) {
 		lines = append(lines, "✅ banned "+escape(ip))
 	}
 
-	if out, err := dockerExec("doveadm", "kick", a.Mailbox); err != nil {
+	resetLines, password := rotateMailboxPassword(a.Mailbox)
+	lines = append(lines, resetLines...)
+
+	return "🔒 <b>Lock result</b>\n" + strings.Join(lines, "\n"), password
+}
+
+// rotateMailboxPassword drops sessions, flushes the auth cache, and rotates the
+// password. It returns the per-step result lines and the new password when the
+// rotation succeeded.
+func rotateMailboxPassword(mailbox string) ([]string, string) {
+	var lines []string
+
+	if out, err := dockerExec("doveadm", "kick", mailbox); err != nil {
 		lines = append(lines, "❌ drop sessions: "+escape(truncate(strings.TrimSpace(out), 200)))
 	} else {
 		lines = append(lines, "✅ dropped IMAP/POP3 sessions")
 	}
-	if out, err := dockerExec("doveadm", "auth", "cache", "flush", a.Mailbox); err != nil {
+	if out, err := dockerExec("doveadm", "auth", "cache", "flush", mailbox); err != nil {
 		lines = append(lines, "❌ flush auth cache: "+escape(truncate(strings.TrimSpace(out), 200)))
 	} else {
 		lines = append(lines, "✅ flushed auth cache")
@@ -904,30 +916,34 @@ func lockMailbox(a *loginAlert) (string, string) {
 	password, err := generatePassword(alertPasswordLength)
 	if err != nil {
 		lines = append(lines, "❌ generate password: "+escape(err.Error()))
-		return "🔒 <b>Lock result</b>\n" + strings.Join(lines, "\n"), ""
+		return lines, ""
 	}
 
-	out, err := dockerExecInput(password+"\n"+password+"\n", "setup", "email", "update", a.Mailbox)
+	out, err := dockerExecInput(password+"\n"+password+"\n", "setup", "email", "update", mailbox)
 	if err != nil {
 		lines = append(lines, "❌ rotate password: "+escape(truncate(strings.TrimSpace(out), 200)))
-		return "🔒 <b>Lock result</b>\n" + strings.Join(lines, "\n"), ""
+		return lines, ""
 	}
 	lines = append(lines, "✅ rotated password")
 
-	return "🔒 <b>Lock result</b>\n" + strings.Join(lines, "\n"), password
+	return lines, password
 }
 
-func sendPassword(bot *tgbotapi.BotAPI, a *loginAlert, password string) error {
+func sendPasswordMessage(bot *tgbotapi.BotAPI, chatID int64, mailbox, password string) error {
 	text := fmt.Sprintf("🔑 New password for <b>%s</b>:\n<code>%s</code>\n\nUpdate your devices, then change it to something you'll remember.",
-		escape(a.Mailbox), escape(password))
+		escape(mailbox), escape(password))
 
-	msg := tgbotapi.NewMessage(a.ChatID, text)
+	msg := tgbotapi.NewMessage(chatID, text)
 	msg.ParseMode = "HTML"
 	if _, err := bot.Send(msg); err != nil {
-		log.Printf("send password for %s: %v", a.Mailbox, err)
+		log.Printf("send password for %s: %v", mailbox, err)
 		return err
 	}
 	return nil
+}
+
+func sendPassword(bot *tgbotapi.BotAPI, a *loginAlert, password string) error {
+	return sendPasswordMessage(bot, a.ChatID, a.Mailbox, password)
 }
 
 func parseAlertPrefix(raw string) (netip.Prefix, error) {

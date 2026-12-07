@@ -26,6 +26,7 @@ Because the bot only makes outbound connections to the Telegram API
 | `/alias_list [mailbox\|*]`         | List aliases (sorted, paginated) for one mailbox; `*` lists all   |
 | `/alias_add <alias> [mailbox]`     | Add `alias@domain` → `mailbox`                                    |
 | `/alias_delete <alias> [mailbox]`  | Remove an alias → mailbox mapping (asks for confirmation)         |
+| `/password_reset <mailbox>`        | Reset a mailbox password to a random value (asks for confirmation) |
 
 `alias` is the local part of an address; the domain is appended from
 `MAIL_DOMAIN`. `mailbox` is either a local part (an existing account or alias,
@@ -41,6 +42,15 @@ to:
 ```sh
 docker exec mail setup alias add support@example.com admin@example.com
 ```
+
+## Password reset
+
+`/password_reset <mailbox>` asks for confirmation, generates a fresh random
+password, drops all IMAP/POP3 sessions for the mailbox, flushes Dovecot's auth
+cache, and sends the new password in a separate message.
+
+The password is not stored by the bot. If the Telegram message is lost, reset it
+again.
 
 ## Login alerts
 
