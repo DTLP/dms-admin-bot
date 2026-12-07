@@ -38,6 +38,8 @@ type config struct {
 	mailContainer  string
 	mailDomain     string
 	defaultMailbox string
+	stateDir       string
+	alertChatID    int64
 }
 
 type alias struct {
@@ -90,6 +92,12 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
+	store, err := newAlertStore(cfg.stateDir)
+	if err != nil {
+		log.Fatalf("alerts: %v", err)
+	}
+	alerts = store
+
 	bot, err := tgbotapi.NewBotAPI(cfg.token)
 	if err != nil {
 		log.Fatalf("telegram: %v", err)
@@ -99,6 +107,8 @@ func main() {
 	if err := registerCommands(bot); err != nil {
 		log.Printf("failed to register commands: %v", err)
 	}
+
+	go alerts.pollLoop(bot)
 
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 60
@@ -143,6 +153,19 @@ func loadConfig() error {
 	}
 	if cfg.userID == 0 {
 		return fmt.Errorf("BOT_USER_ID is required")
+	}
+
+	cfg.stateDir = strings.TrimSpace(os.Getenv("STATE_DIR"))
+	if cfg.stateDir == "" {
+		cfg.stateDir = "/var/lib/dms-admin-bot"
+	}
+	cfg.alertChatID = cfg.userID
+	if raw := strings.TrimSpace(os.Getenv("ALERT_CHAT_ID")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("ALERT_CHAT_ID must be an integer: %w", err)
+		}
+		cfg.alertChatID = id
 	}
 	return nil
 }
@@ -522,14 +545,20 @@ func handleCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) {
 	if !authorized(cb.From) {
 		return
 	}
-	bot.Request(tgbotapi.NewCallback(cb.ID, ""))
+	parts := strings.Split(cb.Data, "|")
+	toast := ""
+	if len(parts) >= 3 && parts[0] == "a" && parts[2] == "lock_yes" {
+		toast = "Locking…"
+	}
+	bot.Request(tgbotapi.NewCallback(cb.ID, toast))
 	if cb.Message == nil {
 		return
 	}
 
-	parts := strings.Split(cb.Data, "|")
 	switch parts[0] {
 	case "noop":
+	case "a":
+		handleAlertCallback(bot, cb, parts)
 	case "page":
 		if len(parts) != 2 {
 			return
@@ -648,7 +677,7 @@ func authorized(u *tgbotapi.User) bool {
 // audit logs an audited action together with the actor's Telegram user id. The
 // standard log package prepends a date and time to every line.
 func audit(userID int64, format string, args ...any) {
-	log.Printf(fmt.Sprintf("audit user=%d "+format, userID), args...)
+	log.Printf("audit user=%d "+format, append([]any{userID}, args...)...)
 }
 
 // logUnauthorized records an ignored message. Log output is throttled per user
@@ -679,7 +708,7 @@ func sendText(bot *tgbotapi.BotAPI, chatID int64, text string) {
 }
 
 func editText(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, text string) {
-	msg := tgbotapi.NewEditMessageText(cb.Message.Chat.ID, cb.Message.MessageID, text)
+	msg := tgbotapi.NewEditMessageTextAndMarkup(cb.Message.Chat.ID, cb.Message.MessageID, text, emptyInlineKeyboard())
 	msg.ParseMode = "HTML"
 	if _, err := bot.Send(msg); err != nil {
 		log.Printf("edit message: %v", err)
@@ -708,7 +737,7 @@ func registerCommands(bot *tgbotapi.BotAPI) error {
 }
 
 func welcomeText() string {
-	return "Welcome to your docker-mailserver alias management bot.\nUse /help to see the available commands."
+	return "Welcome to your docker-mailserver admin bot.\nUse /help to see the available commands."
 }
 
 func helpText() string {
@@ -716,7 +745,7 @@ func helpText() string {
 	if cfg.defaultMailbox != "" {
 		defaultNote = fmt.Sprintf("&lt;mailbox&gt; defaults to <b>%s</b> when omitted.", escape(cfg.defaultMailbox))
 	}
-	return fmt.Sprintf(`<b>%s</b> — manage docker-mailserver aliases.
+	return fmt.Sprintf(`<b>%s</b> — manage docker-mailserver aliases and login alerts.
 
 Commands:
 /alias_list [mailbox|*] — list aliases for one mailbox (* lists all)
@@ -725,6 +754,9 @@ Commands:
 %s
 &lt;mailbox&gt; is a local part (e.g. admin) or a full external address
 (e.g. someone@external.example).
+
+Login alerts are configured in the bot's config.json. New-login messages
+offer Lock mailbox and Acknowledge actions, both with a confirmation step.
 
 Examples:
 /alias_add support admin     → support@%s → admin@%s

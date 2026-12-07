@@ -42,6 +42,92 @@ to:
 docker exec mail setup alias add support@example.com admin@example.com
 ```
 
+## Login alerts
+
+The bot can also watch the mail container's logs and send a Telegram message
+when a mailbox logs in from an address it has not seen before. Alerts are opt-in
+per mailbox.
+
+### Configuration
+
+Alerts are configured in `config.json` inside `STATE_DIR`. The bot creates a
+default file on first start. A typical deployment looks like this:
+
+```json
+{
+  "alerting": {
+    "poll_seconds": 60,
+    "allow": ["192.168.1.10"],
+    "mailboxes": {
+      "admin@example.com": {
+        "allow": ["192.168.1.0/24"]
+      },
+      "sales@example.com": {
+        "disabled": true,
+        "allow": ["192.168.2.10"]
+      }
+    }
+  }
+}
+```
+
+The addresses above are private-range placeholders, not real hosts. Replace
+them with the addresses your mail server actually sees.
+
+What the fields mean:
+
+- **A mailbox present in `mailboxes` is watched.** Omit it to leave it silent.
+  Add `"disabled": true` to pause alerts while keeping its allowlist.
+- **`allow` at the top level applies to every mailbox.** The per-mailbox
+  `allow` list adds to it. This avoids duplicating your home address in every
+  mailbox.
+- **Allowed is not the same as seen.** Allowed addresses are explicit trust and
+  live in `config.json`. Seen addresses are bot state in `state.json`: they have
+  produced one alert and will not produce another until the seen entry ages out
+  (180 days). Allowing an address removes it from seen; removing it from the
+  allowlist makes the next login alert again.
+- **`poll_seconds`** is the scan interval, from 10 to 3600 seconds. The default
+  is 60.
+
+The bot re-reads `config.json` every scan and wakes early when the file
+changes, so no container restart is needed.
+
+### Alert actions
+
+Each alert lists the new address, its network and, when the mail client sends
+an IMAP ID command, the client name and version. The buttons are:
+
+- **Lock mailbox** — bans the address in the fail2ban `custom` jail, drops all
+  IMAP/POP3 sessions for the mailbox, flushes Dovecot's auth cache, rotates the
+  password, and sends the new password in a separate message.
+- **Acknowledge** — closes the alert without adding the address to the
+  allowlist. The address stays in `state.json` as seen, so it will not alert
+  again until the seen entry ages out.
+
+Both buttons ask for confirmation before doing anything. Acknowledge is
+deliberately not the same as an allowlist entry: it stops the message without
+recording trust. Allowlists live in `config.json`, so mirror any change into
+your deployment/Terraform source; the bot does not edit them from Telegram.
+
+A successful Lock also removes the address from `seen` for every mailbox,
+because the fail2ban ban is global. If you later unban it, the next login
+alerts again. Acknowledge leaves it in `seen`.
+
+The new password is sent to `ALERT_CHAT_ID`, so keep that pointing at a private
+chat. The ban applies to mail ports only. Locking does not block SSH, the VPN,
+or the Pangolin dashboard.
+
+### State
+
+`STATE_DIR` holds:
+
+- `config.json` — your settings. Safe to edit by hand.
+- `state.json` — seen addresses, pending alerts and the log cursor. Owned by the
+  bot.
+
+Mount `STATE_DIR` on a persistent volume. Without one, the bot starts fresh
+after the container is recreated.
+
 ## Setup and running
 
 The image is published to the GitHub Container Registry as
@@ -60,6 +146,8 @@ produces `v1.0.0` and `v1.0`).
 | `MAIL_CONTAINER`  | yes      | Name of the docker-mailserver container                             |
 | `MAIL_DOMAIN`     | yes      | Domain the mail server hosts                                        |
 | `DEFAULT_MAILBOX` | no       | Mailbox used when a command omits it (local part or full address)   |
+| `STATE_DIR`       | no       | Directory for `config.json` and `state.json` (default `/var/lib/dms-admin-bot`) |
+| `ALERT_CHAT_ID`   | no       | Chat that receives login alerts (defaults to `BOT_USER_ID`)         |
 
 Only `BOT_USER_ID` is allowed to issue commands — everyone else is ignored.
 

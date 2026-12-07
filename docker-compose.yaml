@@ -30,6 +30,8 @@ services:
         max-file: "3"
     depends_on:
       - docker-socket-proxy
+    volumes:
+      - ./state:/state
     environment:
       # Talk to the proxy instead of the host socket directly.
       DOCKER_HOST: tcp://docker-socket-proxy:2375
@@ -38,3 +40,5 @@ services:
       MAIL_CONTAINER: ${MAIL_CONTAINER:?MAIL_CONTAINER is required}
       MAIL_DOMAIN: ${MAIL_DOMAIN:?MAIL_DOMAIN is required}
       DEFAULT_MAILBOX: ${DEFAULT_MAILBOX:-}
+      STATE_DIR: /state
+      ALERT_CHAT_ID: ${ALERT_CHAT_ID:-}
