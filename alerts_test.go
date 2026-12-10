@@ -158,6 +158,93 @@ func TestCollectNewEvents(t *testing.T) {
 	}
 }
 
+func TestSuppressRuleMatches(t *testing.T) {
+	rule := suppressRule{Client: "Example Mail 1.2.3", Network: "Example Network"}
+	tests := []struct {
+		name    string
+		client  string
+		network string
+		want    bool
+	}{
+		{"both match", "Example Mail 1.2.3", "Example Network (GB)", true},
+		{"case insensitive", "example mail 1.2.3", "example network (gb)", true},
+		{"client only", "Example Mail 1.2.3", "Example ISP (GB)", false},
+		{"network only", "Other Mail", "Example Network (GB)", false},
+		{"new client version", "Example Mail 1.3.0", "Example Network (GB)", false},
+		{"empty client", "", "Example Network (GB)", false},
+		{"empty network", "Example Mail 1.2.3", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := rule.matches(tt.client, tt.network); got != tt.want {
+				t.Errorf("matches(%q, %q) = %v, want %v", tt.client, tt.network, got, tt.want)
+			}
+		})
+	}
+
+	if (suppressRule{Client: "x"}).matches("x", "x") {
+		t.Error("rule with no network matched")
+	}
+	if (suppressRule{Network: "x"}).matches("x", "x") {
+		t.Error("rule with no client matched")
+	}
+}
+
+func TestSuppressMatchLocked(t *testing.T) {
+	store := &alertStore{config: botConfig{Alerting: alertingConfig{
+		Suppress: []suppressRule{
+			{Client: "Other Mail", Network: "Other ISP"},
+			{Client: "Example Mail 1.2.3", Network: "Example Network"},
+		},
+	}}}
+
+	rule, ok := store.suppressMatchLocked([]loginEvent{
+		{Client: "Example Mail 1.2.3", Network: "Example Network (GB)"},
+	})
+	if !ok || rule.Client != "Example Mail 1.2.3" {
+		t.Fatalf("suppressMatchLocked() = %#v, %v; want Example Mail rule", rule, ok)
+	}
+
+	if _, ok := store.suppressMatchLocked([]loginEvent{
+		{Client: "Other Mail", Network: "Example Network (GB)"},
+	}); ok {
+		t.Error("alert suppressed on network alone")
+	}
+	if _, ok := store.suppressMatchLocked([]loginEvent{
+		{Client: "Example Mail 1.2.3", Network: ""},
+	}); ok {
+		t.Error("alert suppressed when RDAP returned no network")
+	}
+}
+
+func TestNormalizeConfigSuppress(t *testing.T) {
+	saved := cfg.mailDomain
+	cfg.mailDomain = "example.com"
+	t.Cleanup(func() { cfg.mailDomain = saved })
+
+	conf := botConfig{Alerting: alertingConfig{
+		Suppress:  []suppressRule{{Client: " Example Mail 1.2.3 ", Network: " Example Network "}},
+		Mailboxes: map[string]*mailboxAlertConfig{},
+	}}
+	if err := normalizeConfig(&conf); err != nil {
+		t.Fatalf("normalizeConfig() error = %v", err)
+	}
+	want := suppressRule{Client: "Example Mail 1.2.3", Network: "Example Network"}
+	if got := conf.Alerting.Suppress[0]; got != want {
+		t.Errorf("Suppress[0] = %#v, want %#v", got, want)
+	}
+
+	for _, rule := range []suppressRule{{Client: "x"}, {Network: "x"}, {}} {
+		conf := botConfig{Alerting: alertingConfig{
+			Suppress:  []suppressRule{rule},
+			Mailboxes: map[string]*mailboxAlertConfig{},
+		}}
+		if err := normalizeConfig(&conf); err == nil {
+			t.Errorf("normalizeConfig() error = nil for rule %#v, want error", rule)
+		}
+	}
+}
+
 func TestForgetSeenLocked(t *testing.T) {
 	now := time.Now()
 	store := &alertStore{state: alertState{Seen: map[string]map[string]time.Time{

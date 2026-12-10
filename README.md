@@ -68,6 +68,9 @@ default file on first start. A typical deployment looks like this:
   "alerting": {
     "poll_seconds": 60,
     "allow": ["192.168.1.10"],
+    "suppress": [
+      { "client": "Example Mail 1.2.3", "network": "Example Network" }
+    ],
     "mailboxes": {
       "admin@example.com": {
         "allow": ["192.168.1.0/24"]
@@ -96,6 +99,14 @@ What the fields mean:
   produced one alert and will not produce another until the seen entry ages out
   (180 days). Allowing an address removes it from seen; removing it from the
   allowlist makes the next login alert again.
+- **`suppress`** drops an alert without sending it when the IMAP client name
+  and the RDAP network both contain the given text, ignoring case. Both fields
+  are required, so a rule can never match on the network alone. The address is
+  not recorded as seen, so a login alerts again if the rule stops matching,
+  the client version changes, or the rule is removed. If RDAP fails and the
+  network is unknown, the rule does not match and the alert is sent. The client
+  name comes from the client's own IMAP ID command, so a rule like this also
+  silences an attacker who claims the same client on the same network.
 - **`poll_seconds`** is the scan interval, from 10 to 3600 seconds. The default
   is 60.
 

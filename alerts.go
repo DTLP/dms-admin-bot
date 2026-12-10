@@ -58,12 +58,29 @@ type botConfig struct {
 type alertingConfig struct {
 	PollSeconds int                            `json:"poll_seconds"`
 	Allow       []string                       `json:"allow,omitempty"`
+	Suppress    []suppressRule                 `json:"suppress,omitempty"`
 	Mailboxes   map[string]*mailboxAlertConfig `json:"mailboxes"`
 }
 
 type mailboxAlertConfig struct {
 	Disabled bool     `json:"disabled,omitempty"`
 	Allow    []string `json:"allow,omitempty"`
+}
+
+// suppressRule drops a login alert without sending it when the client and
+// network both contain the given text, ignoring case. Both fields are
+// required so a rule can never match on the network alone.
+type suppressRule struct {
+	Client  string `json:"client"`
+	Network string `json:"network"`
+}
+
+func (r suppressRule) matches(client, network string) bool {
+	if r.Client == "" || r.Network == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(client), strings.ToLower(r.Client)) &&
+		strings.Contains(strings.ToLower(network), strings.ToLower(r.Network))
 }
 
 type alertState struct {
@@ -269,6 +286,15 @@ func normalizeConfig(c *botConfig) error {
 	var err error
 	if a.Allow, err = normalizeAllow(a.Allow); err != nil {
 		return fmt.Errorf("alerting.allow: %w", err)
+	}
+
+	for i := range a.Suppress {
+		rule := &a.Suppress[i]
+		rule.Client = strings.TrimSpace(rule.Client)
+		rule.Network = strings.TrimSpace(rule.Network)
+		if rule.Client == "" || rule.Network == "" {
+			return fmt.Errorf("alerting.suppress: rule %d needs both client and network", i+1)
+		}
 	}
 
 	normalized := make(map[string]*mailboxAlertConfig, len(a.Mailboxes))
@@ -600,6 +626,15 @@ func (s *alertStore) poll(bot *tgbotapi.BotAPI) error {
 			p.events[i].Network = network
 		}
 
+		if rule, ok := s.suppressMatchLocked(p.events); ok {
+			// Do not mark it seen: the login stays unacknowledged, so it
+			// alerts again if the rule stops matching or is removed.
+			delete(s.state.Seen[p.mailbox], p.ip)
+			log.Printf("suppressed login alert for %s from %s: client %q on %q matches rule client %q network %q",
+				p.mailbox, p.ip, p.events[0].Client, p.events[0].Network, rule.Client, rule.Network)
+			continue
+		}
+
 		id, err := newAlertID()
 		if err != nil {
 			return err
@@ -666,6 +701,20 @@ func (s *alertStore) collectNewEvents(events []loginEvent, now time.Time) map[al
 	}
 
 	return pending
+}
+
+// suppressMatchLocked reports the first suppress rule that matches any event in
+// the alert. A matched alert is never sent, and the caller drops the seen entry
+// so the login is not treated as acknowledged.
+func (s *alertStore) suppressMatchLocked(events []loginEvent) (suppressRule, bool) {
+	for _, rule := range s.config.Alerting.Suppress {
+		for _, event := range events {
+			if rule.matches(event.Client, event.Network) {
+				return rule, true
+			}
+		}
+	}
+	return suppressRule{}, false
 }
 
 func buildAlertText(a *loginAlert) string {
