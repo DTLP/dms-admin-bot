@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"strings"
@@ -437,6 +438,27 @@ func TestNormalizeFilter(t *testing.T) {
 		if err == nil && got != tt.want {
 			t.Errorf("normalizeFilter(%q) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+func TestRedactingWriter(t *testing.T) {
+	const token = "123456789:test-secret"
+	var buf bytes.Buffer
+	w := redactingWriter{out: &buf, secrets: []string{token}}
+	msg := []byte(`Post "https://api.telegram.org/bot123456789:test-secret/getUpdates": connection reset`)
+	n, err := w.Write(msg)
+	if err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if n != len(msg) {
+		t.Errorf("Write() = %d, want %d", n, len(msg))
+	}
+	got := buf.String()
+	if strings.Contains(got, token) {
+		t.Errorf("log output = %q, contains token", got)
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Errorf("log output = %q, missing redaction marker", got)
 	}
 }
 

@@ -4,8 +4,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -91,10 +93,32 @@ var (
 	lastUnauthorizedLog = map[int64]time.Time{}
 )
 
+// redactingWriter replaces sensitive values in log output before writing it.
+// The Telegram bot library logs errors with the full request URL, which
+// contains the bot token.
+type redactingWriter struct {
+	out     io.Writer
+	secrets []string
+}
+
+func (w redactingWriter) Write(p []byte) (int, error) {
+	b := p
+	for _, secret := range w.secrets {
+		if secret != "" {
+			b = bytes.ReplaceAll(b, []byte(secret), []byte("[REDACTED]"))
+		}
+	}
+	if _, err := w.out.Write(b); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func main() {
 	if err := loadConfig(); err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	log.SetOutput(redactingWriter{out: os.Stderr, secrets: []string{cfg.token}})
 
 	store, err := newAlertStore(cfg.stateDir)
 	if err != nil {
