@@ -27,6 +27,7 @@ import (
 const (
 	alertLookback       = 24 * time.Hour
 	alertLogOverlap     = 5 * time.Second
+	alertClientGrace    = 5 * time.Second
 	alertRetention      = 30 * 24 * time.Hour
 	alertEventLimit     = 5
 	alertPasswordLength = 32
@@ -142,6 +143,10 @@ var dockerLogs = func(since time.Time) (string, error) {
 	}
 	return stdout.String(), nil
 }
+
+// alertSleep waits for a missing IMAP client ID. It is a variable so tests can
+// substitute a fake.
+var alertSleep = time.Sleep
 
 // dockerExecInput runs a command inside the mail container with stdin. It is
 // separate from dockerExec so tests can inspect the input, and so passwords
@@ -599,6 +604,22 @@ func (s *alertStore) poll(bot *tgbotapi.BotAPI) error {
 		return s.saveStateLocked()
 	}
 
+	if wait := clientGraceWait(pending, clients, now); wait > 0 {
+		alertSleep(wait)
+		out, err := dockerLogs(since)
+		if err != nil {
+			log.Printf("alerts: reload logs for client ID: %v", err)
+		} else {
+			lines = strings.Split(strings.TrimRight(out, "\n"), "\n")
+			if len(lines) == 1 && lines[0] == "" {
+				lines = nil
+			}
+			for ip, client := range parseIDEvents(lines) {
+				clients[ip] = client
+			}
+		}
+	}
+
 	keys := make([]alertKey, 0, len(pending))
 	for key := range pending {
 		keys = append(keys, key)
@@ -669,6 +690,29 @@ func (s *alertStore) poll(bot *tgbotapi.BotAPI) error {
 		s.state.LastCheck = now.Add(-alertLogOverlap)
 	}
 	return s.saveStateLocked()
+}
+
+// clientGraceWait returns how long to wait for a client ID event that follows
+// a login. Dovecot logs the login first and the IMAP ID command separately, so
+// a poll that lands between them would otherwise miss the client and bypass a
+// suppress rule.
+func clientGraceWait(pending map[alertKey]*pendingAlert, clients map[string]string, now time.Time) time.Duration {
+	var wait time.Duration
+	for _, p := range pending {
+		if _, ok := clients[p.ip]; ok {
+			continue
+		}
+		for _, event := range p.events {
+			remaining := alertClientGrace - now.Sub(event.Time)
+			if remaining > wait {
+				wait = remaining
+			}
+		}
+	}
+	if wait > alertClientGrace {
+		wait = alertClientGrace
+	}
+	return wait
 }
 
 // collectNewEvents filters logins against each mailbox's enabled flag,

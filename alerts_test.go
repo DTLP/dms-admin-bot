@@ -338,6 +338,85 @@ func TestParseIDEvents(t *testing.T) {
 	}
 }
 
+func TestPollWaitsForClientIDBeforeActions(t *testing.T) {
+	savedDomain := cfg.mailDomain
+	savedLogs := dockerLogs
+	savedRDAP := rdapLookup
+	savedSleep := alertSleep
+	t.Cleanup(func() {
+		cfg.mailDomain = savedDomain
+		dockerLogs = savedLogs
+		rdapLookup = savedRDAP
+		alertSleep = savedSleep
+	})
+	cfg.mailDomain = "example.com"
+
+	now := time.Now().UTC()
+	loginTime := now.Add(-100 * time.Millisecond)
+	loginLine := fmt.Sprintf("%s %s mail dovecot: imap-login: Logged in: user=<admin@example.com>, method=PLAIN, rip=192.0.2.10, lip=10.0.0.1",
+		loginTime.Format(time.RFC3339Nano), loginTime.Format(time.RFC3339Nano))
+	idLine := fmt.Sprintf("%s %s mail dovecot: imap-login: {\"event\":\"imap_id_received\",\"fields\":{\"remote_ip\":\"192.0.2.10\",\"id_param_name\":\"Thunderbird for Android\",\"id_param_version\":\"26.1\"}}",
+		now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+
+	calls := 0
+	dockerLogs = func(time.Time) (string, error) {
+		calls++
+		if calls == 1 {
+			return loginLine, nil
+		}
+		return loginLine + "\n" + idLine, nil
+	}
+	rdapLookup = func(string) string { return "O2Online (GB)" }
+	var sleeps []time.Duration
+	alertSleep = func(d time.Duration) {
+		sleeps = append(sleeps, d)
+	}
+
+	conf := botConfig{Alerting: alertingConfig{
+		PollSeconds: 60,
+		Suppress:    []suppressRule{{Client: "Thunderbird for Android", Network: "O2Online"}},
+		Mailboxes:   map[string]*mailboxAlertConfig{"admin@example.com": {}},
+	}}
+	dir := t.TempDir()
+	configData, err := json.Marshal(conf)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	configPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(configPath, configData, 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store := &alertStore{
+		configPath: configPath,
+		statePath:  filepath.Join(dir, "state.json"),
+		config:     conf,
+		state: alertState{
+			Seen:      map[string]map[string]time.Time{},
+			Alerts:    map[string]*loginAlert{},
+			LastCheck: now.Add(-time.Minute),
+		},
+	}
+
+	if err := store.poll(nil); err != nil {
+		t.Fatalf("poll() error = %v", err)
+	}
+	if len(sleeps) != 1 {
+		t.Fatalf("sleeps = %v, want one client grace wait", sleeps)
+	}
+	if sleeps[0] <= 0 || sleeps[0] > alertClientGrace {
+		t.Errorf("sleep = %v, want between 0 and %v", sleeps[0], alertClientGrace)
+	}
+	if calls != 2 {
+		t.Errorf("dockerLogs calls = %d, want 2", calls)
+	}
+	if len(store.state.Alerts) != 0 {
+		t.Errorf("alerts = %d, want 0 after suppress rule matched", len(store.state.Alerts))
+	}
+	if _, ok := store.state.Seen["admin@example.com"]["192.0.2.10"]; ok {
+		t.Error("suppressed address was left in seen")
+	}
+}
+
 func callbackData(button tgbotapi.InlineKeyboardButton) string {
 	if button.CallbackData == nil {
 		return ""

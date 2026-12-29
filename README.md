@@ -106,7 +106,9 @@ What the fields mean:
   the client version changes, or the rule is removed. If RDAP fails and the
   network is unknown, the rule does not match and the alert is sent. The client
   name comes from the client's own IMAP ID command, so a rule like this also
-  silences an attacker who claims the same client on the same network.
+  silences an attacker who claims the same client on the same network. The bot
+  waits up to 5 seconds for the IMAP ID event before sending an alert, because
+  Dovecot logs it separately from the login.
 - **`poll_seconds`** is the scan interval, from 10 to 3600 seconds. The default
   is 60.
 
